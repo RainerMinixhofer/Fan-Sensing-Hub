@@ -1,12 +1,30 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
+#include <ArduinoOTA.h>
 #include <PubSubClient.h>
 #include <ESPAsyncWebServer.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
 #include <math.h>
 #include "local_secrets.h"
 
 // ====== CONFIGURATION ======
 // Secrets are provided by include/local_secrets.h (gitignored).
+
+// ====== OTA HARDENING & BEST PRACTICES ======
+// OTA Stability depends on:
+// 1. WiFi Signal: RSSI > -70 dBm (move closer to router if failing)
+// 2. WiFi Band: Locked to 802.11g (20 MHz) for stability, not 11b
+// 3. WiFi Power: Disabled sleep mode to maintain connection during transfer
+// 4. Loop Priority: ArduinoOTA.handle() gets minimal competing tasks during OTA
+// 5. Stall Detection: Monitors 20-second timeout for transfer progress
+// 6. Error Reporting: Detailed error messages guide troubleshooting
+// 
+// If OTA fails during transfer (not authentication):
+// - Check WiFi RSSI with: Serial Monitor after connecting
+// - Relocate device < 2 meters from router
+// - Reduce 2.4GHz interference (microwave, cordless phone, neighbor WiFi)
+// - Retry OTA upload; it may succeed on second attempt
 
 // GPIO pins for 8 fans
 const int fanPins[8] = {0, 13, 12, 14, 2, 3, 4, 5};
@@ -15,29 +33,71 @@ const int fanPins[8] = {0, 13, 12, 14, 2, 3, 4, 5};
 const int pwmOutputPin = 15; // Internal PWM output
 const int pwmSourceSelectPin = 16; // LOW: internal GPIO15 source, HIGH: external analog source
 const uint16_t pwmRange = 1023;
-const uint16_t pwmFrequencyHz = 25000;
-const uint8_t autoPwmStartupThresholdPercent = 20;
+uint16_t pwmFrequencyHz = 25000;  // Configurable for frequency variation testing
+const unsigned long wifiConnectTimeoutMs = 30000;
+const unsigned long wifiReconnectIntervalMs = 10000;
+const char *configPath = "/config.json";
+
+// Climate PWM config structure with defaults
+struct ClimatePwmConfig {
+  uint8_t startupThresholdPercent = 20;
+  float baseScore = 18.0f;
+  float dewMarginCoeff = 4.0f;
+  float dewMarginMultiplier = 16.0f;
+  float humidityGapCoeff = 3.0f;
+  float humidityGapMax = 24.0f;
+  float relHumExcessCoeff = 0.45f;
+  float relHumExcessMax = 16.0f;
+  float relHumThreshold = 60.0f;
+  float outsideHumidityPenalty = -50.0f;
+  float pressureCoeff = 0.03f;
+  float pressureAdjustMax = 4.0f;
+  float referencePressure = 1013.25f;
+  uint16_t pwmOverrideDurationSec = 300;  // 5 minutes
+  uint8_t disableFanOperation = 0;        // 1 = disabled, 0 = enabled
+  uint16_t pwmFrequency = 25000;          // PWM frequency in Hz (100-40000)
+};
+
+// MQTT topics configuration
+struct MqttTopicsConfig {
+  char tempDome[128] = "openknx.0.Sensoren.Raumtemperaturen.Raumtemperatur_Sternwarte_Kuppel";
+  char relHumDome[128] = "openknx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Kuppel";
+  char relHumOutdoors[128] = "openknx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Dach";
+  char pressureDome[128] = "openknx.0.Sensoren.Wetterstation_Universal.Luftdruck_Kuppel_Sternwarte";
+  char pressureOutdoors[128] = "openknx.0.Sensoren.Wetterstation_Universal.Luftdruck";
+  char tempOutdoors[128] = "openknx.0.Sensoren.Wetterstation_Universal.Temperatur";
+  char absHumRoofMeasured[128] = "openknx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Dach";
+  char absHumDomeMeasured[128] = "openknx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Kuppel";
+};
+
+ClimatePwmConfig climateConfig;
+MqttTopicsConfig mqttTopics;
+
+// Forward declarations
+bool saveConfig();
+bool loadConfig();
+void resubscribeMqtt();
 
 bool useInternalPwm = true;
 uint8_t fanSpeedPercent = 0;
 bool pwmOverrideActive = false;
 unsigned long pwmOverrideUntilMs = 0;
-const unsigned long pwmOverrideDurationMs = 5UL * 60UL * 1000UL;
+bool otaUpdateInProgress = false;
+unsigned long otaProgressLastMs = 0;
+unsigned long otaProgressTimeoutMs = 20000;  // 20 second timeout for OTA stall detection
+bool wifiMacValidated = false;
+unsigned long lastWiFiReconnectAttemptMs = 0;
 
 // KNX climate input topics from ioBroker publish mapping
-const char *topicKnxTempDome = "knx.0.Sensoren.Raumtemperaturen.Raumtemperatur_Sternwarte_Kuppel";
-const char *topicKnxRelHumDome = "knx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Kuppel";
-const char *topicKnxRelHumOutdoors = "knx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Dach";
-const char *topicKnxPressureOutdoors = "knx.0.Sensoren.Wetterstation_Universal.Luftdruck";
-const char *topicKnxTempOutdoors = "knx.0.Sensoren.Wetterstation_Universal.Temperatur";
-const char *topicKnxAbsHumRoofMeasured = "knx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Dach";
-const char *topicKnxAbsHumDomeMeasured = "knx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Kuppel";
+// These are now loaded from config.json, but keep old const char* for reference
+// const char *topicKnxTempDome = "openknx.0.Sensoren.Raumtemperaturen.Raumtemperatur_Sternwarte_Kuppel";
 
 // Latest climate readings
 float relHumDome = NAN;
 float relHumOutdoors = NAN;
 float tempDomeC = NAN;
 float tempOutdoorsC = NAN;
+float pressureDomeHpa = NAN;
 float pressureOutdoorsHpa = NAN;
 float absHumidityDomeMeasured = NAN;
 float absHumidityRoofMeasured = NAN;
@@ -56,6 +116,8 @@ String lastMqttTopic = "";
 
 // Pulse counters
 volatile unsigned long pulseCount[8] = {0};
+volatile unsigned long lastInterruptTime[8] = {0};  // Debounce timing for each fan
+const unsigned long debounceIntervalMicros = 1000;  // Minimum 1ms between counted pulses (prevents bounce)
 unsigned int rpm[8] = {0};
 
 // MQTT client
@@ -102,6 +164,10 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
     .climate-full-width .climate-item { text-align: center; }
     .climate-note { margin-top: 10px; color: #666; font-size: 0.85em; }
     .mqtt-debug { margin-top: 8px; color: #555; font-size: 0.8em; word-break: break-all; }
+    #humidityDeltaChart { height: 240px; margin-bottom: 20px; }
+    .risk-legend { margin: -8px 0 16px 0; font-size: 0.85em; color: #444; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .risk-chip { display: inline-flex; align-items: center; gap: 6px; }
+    .risk-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
     #rpmChart { height: 320px; margin-bottom: 20px; }
     #historyChart { height: 360px; margin-bottom: 10px; }
     footer { text-align: center; margin-top: 20px; font-size: 0.9em; color: #666; }
@@ -123,7 +189,7 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
             <div class="climate-item"><div class="climate-label">RH</div><div class="climate-value" id="climateRhDome">--</div></div>
             <div class="climate-item"><div class="climate-label">Temp</div><div class="climate-value" id="climateTempDome">--</div></div>
             <div class="climate-item"><div class="climate-label">Dew Point</div><div class="climate-value" id="climateDewPointDome">--</div></div>
-            <div class="climate-item climate-spacer" aria-hidden="true"></div>
+            <div class="climate-item"><div class="climate-label">Pressure</div><div class="climate-value" id="climatePressureDome">--</div></div>
             <div class="climate-item"><div class="climate-label">Calc. Abs Humidity</div><div class="climate-value" id="climateAbsHumidityDomeCalc">--</div></div>
             <div class="climate-item"><div class="climate-label">Meas. Abs Humidity</div><div class="climate-value" id="climateAbsHumidityDomeMeasured">--</div></div>
           </div>
@@ -145,8 +211,16 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
       </div>
       <div class="climate-note">Measured absolute humidity values are display-only. Smart PWM control uses the derived values from temperature and relative humidity. Automatic PWM values below 20% are forced to 0% because the fans do not start reliably below that level.</div>
     </div>
+    <div id="humidityDeltaChart"></div>
+    <div class="risk-legend" id="humidityRiskLegend">
+      <span>Condensation Risk:</span>
+      <span class="risk-chip"><span class="risk-dot" style="background:#d73027;"></span>High (dew margin ≤ 1.0 C)</span>
+      <span class="risk-chip"><span class="risk-dot" style="background:#f39c12;"></span>Medium (dew margin ≤ 3.0 C)</span>
+      <span class="risk-chip"><span class="risk-dot" style="background:#2c7fb8;"></span>Low (dew margin &gt; 3.0 C)</span>
+    </div>
     <div id="rpmChart"></div>
     <div id="historyChart"></div>
+
     <div class="control-panel">
       <div class="control-row">
         <label>
@@ -159,6 +233,73 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
       </div>
       <div id="controlStatus">Source: external PWM input (GPIO16 LOW)</div>
     </div>
+
+    <div class="control-panel" id="configPanel">
+      <div style="font-weight: 600; font-size: 1.05em; cursor: pointer; user-select: none; padding: 4px; margin: -4px;" id="cfgToggleHeader">
+        ⚙️ <span id="cfgToggleText">Climate Config</span>
+      </div>
+      <div id="cfgContent" style="display: none; margin-top: 14px;">
+        <div class="climate-columns" style="gap: 20px;">
+          <div style="background: #f9f9f9; padding: 12px; border-radius: 6px;">
+            <div style="font-weight: 600; margin-bottom: 12px; color: #333;">Thresholds & Weights</div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 10px; font-size: 0.95em;">
+              <div><label>Startup Threshold (%) <input type="number" id="cfgStartup" min="0" max="100" step="1" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Base Score <input type="number" id="cfgBase" min="0" max="50" step="0.5" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>RH Threshold (%) <input type="number" id="cfgRhThreshold" min="20" max="80" step="1" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>RH Excess Coeff <input type="number" id="cfgRhExcessCoeff" min="0" max="2" step="0.05" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>RH Excess Max <input type="number" id="cfgRhExcessMax" min="5" max="30" step="1" style="width: 70px; padding: 4px;"></label></div>
+            </div>
+          </div>
+          <div style="background: #f9f9f9; padding: 12px; border-radius: 6px;">
+            <div style="font-weight: 600; margin-bottom: 12px; color: #333;">Advanced Parameters</div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 10px; font-size: 0.95em;">
+              <div><label>Dew Margin Coeff <input type="number" id="cfgDewMarginCoeff" min="0" max="10" step="0.5" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Dew Margin Multiplier <input type="number" id="cfgDewMarginMult" min="5" max="40" step="1" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Humidity Gap Coeff <input type="number" id="cfgHumidityCoeff" min="0.5" max="10" step="0.5" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Humidity Gap Max <input type="number" id="cfgHumidityMax" min="10" max="50" step="1" style="width: 70px; padding: 4px;"></label></div>
+            </div>
+          </div>
+          <div style="background: #f9f9f9; padding: 12px; border-radius: 6px;">
+            <div style="font-weight: 600; margin-bottom: 12px; color: #333;">Pressure & Penalties</div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 10px; font-size: 0.95em;">
+              <div><label>Reference Pressure (hPa) <input type="number" id="cfgRefPressure" min="1000" max="1030" step="0.1" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Pressure Coeff <input type="number" id="cfgPressureCoeff" min="0" max="0.1" step="0.005" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Pressure Adjust Max <input type="number" id="cfgPressureMax" min="1" max="10" step="0.5" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Outside Humidity Penalty <input type="number" id="cfgOutsidePenalty" min="-100" max="0" step="5" style="width: 70px; padding: 4px;"></label></div>
+              <div><label>Override Duration (sec) <input type="number" id="cfgOverrideDur" min="60" max="3600" step="60" style="width: 70px; padding: 4px;"></label></div>
+              <div><label><input type="checkbox" id="cfgDisableFan"> Disable Fan Operation</label></div>
+            </div>
+          </div>
+          <div style="background: #f9f9f9; padding: 12px; border-radius: 6px;">
+            <div style="font-weight: 600; margin-bottom: 12px; color: #333;">PWM Test (Fan Speed Variation Diagnosis)</div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 10px; font-size: 0.95em;">
+              <div><label>PWM Frequency (Hz) <input type="number" id="cfgPwmFreq" min="100" max="40000" step="100" style="width: 100px; padding: 4px;"></label></div>
+              <div style="font-size: 0.85em; color: #666;">Test different PWM frequencies to see if fan speed variation changes. Typical: 25000 Hz. Try 1000, 5000, 10000 Hz.</div>
+            </div>
+          </div>
+          <div style="background: #f9f9f9; padding: 12px; border-radius: 6px;">
+            <div style="font-weight: 600; margin-bottom: 12px; color: #333;">MQTT Topics</div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 10px; font-size: 0.90em;">
+              <div><label>Dome Temp: <input type="text" id="cfgMqttTempDome" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Dome RH: <input type="text" id="cfgMqttRelHumDome" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Outdoors RH: <input type="text" id="cfgMqttRelHumOutdoors" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Dome Pressure: <input type="text" id="cfgMqttPressureDome" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Pressure: <input type="text" id="cfgMqttPressure" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Outdoors Temp: <input type="text" id="cfgMqttTempOutdoors" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Roof Abs. Hum: <input type="text" id="cfgMqttAbsHumRoof" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+              <div><label>Dome Abs. Hum: <input type="text" id="cfgMqttAbsHumDome" style="width: 100%; padding: 4px; box-sizing: border-box; font-size: 0.9em;"></label></div>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap;">
+          <button type="button" id="cfgLoadBtn" style="padding: 7px 14px; cursor: pointer;">Load from Device</button>
+          <button type="button" id="cfgSaveBtn" style="padding: 7px 14px; cursor: pointer;">Save to Device</button>
+          <button type="button" id="cfgResetBtn" style="padding: 7px 14px; cursor: pointer; background: #f5a623;">Reset to Defaults</button>
+        </div>
+        <div id="cfgStatus" style="margin-top: 10px; color: #666; font-size: 0.9em;"></div>
+      </div>
+    </div>
+
     <footer>Updated every 2 seconds</footer>
   </div>
 
@@ -185,8 +326,45 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
       return values.map((value) => ({ y: value, color: rpmToColor(value) }));
     }
 
+    function toPressureDeltaSeries(deltaHpa) {
+      if (!Number.isFinite(Number(deltaHpa))) {
+        return fanLabels.map(() => null);
+      }
+      const delta = Number(deltaHpa);
+      return fanLabels.map(() => delta);
+    }
+
+    function toAbsHumidityDelta(value) {
+      if (!Number.isFinite(Number(value))) {
+        return null;
+      }
+      return Number(value);
+    }
+
+    function toDewMargin(tempDomeC, dewPointDomeC) {
+      if (!Number.isFinite(Number(tempDomeC)) || !Number.isFinite(Number(dewPointDomeC))) {
+        return null;
+      }
+      return Number(tempDomeC) - Number(dewPointDomeC);
+    }
+
+    function getDewRiskColor(dewMarginC) {
+      if (!Number.isFinite(Number(dewMarginC))) {
+        return '#2c7fb8';
+      }
+      if (dewMarginC <= 1.0) {
+        return '#d73027';
+      }
+      if (dewMarginC <= 3.0) {
+        return '#f39c12';
+      }
+      return '#2c7fb8';
+    }
+
+    let humidityDeltaChart = null;
     let chart = null;
     let historyChart = null;
+    const humidityDeltaChartContainer = document.getElementById('humidityDeltaChart');
     const chartContainer = document.getElementById('rpmChart');
     const historyContainer = document.getElementById('historyChart');
     const internalPwmToggle = document.getElementById('internalPwmToggle');
@@ -214,6 +392,7 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
       rhOutdoors: document.getElementById('climateRhOutdoors'),
       tempDome: document.getElementById('climateTempDome'),
       tempOutdoors: document.getElementById('climateTempOutdoors'),
+      pressureDome: document.getElementById('climatePressureDome'),
       pressureOutdoors: document.getElementById('climatePressureOutdoors'),
       dewPointDome: document.getElementById('climateDewPointDome'),
       dewPointOutdoors: document.getElementById('climateDewPointOutdoors'),
@@ -243,6 +422,7 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
       climateElements.rhOutdoors.textContent = formatClimateValue(climate.rh_outdoors, '%');
       climateElements.tempDome.textContent = formatClimateValue(climate.temp_dome_c, 'C');
       climateElements.tempOutdoors.textContent = formatClimateValue(climate.temp_outdoors_c, 'C');
+      climateElements.pressureDome.textContent = formatClimateValue(climate.pressure_dome_hpa, 'hPa');
       climateElements.pressureOutdoors.textContent = formatClimateValue(climate.pressure_outdoors_hpa, 'hPa');
       climateElements.dewPointDome.textContent = formatClimateValue(climate.dew_point_dome_c, 'C');
       climateElements.dewPointOutdoors.textContent = formatClimateValue(climate.dew_point_outdoors_c, 'C');
@@ -340,19 +520,81 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
         accessibility: { enabled: false }
       });
 
+      humidityDeltaChart = Highcharts.chart('humidityDeltaChart', {
+        chart: { type: 'spline' },
+        title: { text: 'Humidity Delta and Dew Margin (Dome)' },
+        xAxis: {
+          type: 'datetime',
+          title: { text: 'Time' }
+        },
+        yAxis: [{
+          title: { text: 'Delta (g/m3)' },
+          plotLines: [{
+            value: 0,
+            color: '#888',
+            width: 1,
+            dashStyle: 'ShortDot'
+          }]
+        }, {
+          title: { text: 'Dew Point Margin (C)' },
+          opposite: true,
+          plotLines: [{
+            value: 0,
+            color: '#d73027',
+            width: 1,
+            dashStyle: 'ShortDot'
+          }]
+        }],
+        tooltip: {
+          shared: true,
+          xDateFormat: '%H:%M:%S'
+        },
+        series: [{
+          name: 'Abs Humidity Delta',
+          data: [],
+          yAxis: 0,
+          color: '#2c7fb8',
+          lineWidth: 2,
+          marker: { enabled: false },
+          tooltip: { valueSuffix: ' g/m3' }
+        }, {
+          name: 'Dew Point Margin',
+          data: [],
+          yAxis: 1,
+          color: '#2c7fb8',
+          lineWidth: 2,
+          marker: { enabled: false },
+          dashStyle: 'ShortDash',
+          tooltip: { valueSuffix: ' C' }
+        }],
+        credits: { enabled: false }
+      });
+
       chart = Highcharts.chart('rpmChart', {
         chart: { type: 'column' },
         title: { text: 'Live Fan Speeds' },
         xAxis: { categories: fanLabels },
-        yAxis: {
+        yAxis: [{
           min: 0,
           max: maxRpm,
           title: { text: 'RPM' }
-        },
-        legend: { enabled: false },
+        }, {
+          title: { text: 'Pressure Delta (hPa)' },
+          opposite: true
+        }],
+        legend: { enabled: true },
         series: [{
           name: 'RPM',
           data: toChartPoints([0, 0, 0, 0, 0, 0, 0, 0])
+        }, {
+          type: 'spline',
+          name: 'Pressure Delta (Dome - Ambient)',
+          data: toPressureDeltaSeries(null),
+          yAxis: 1,
+          color: '#1f7a8c',
+          marker: { enabled: false },
+          lineWidth: 2,
+          dashStyle: 'ShortDash'
         }],
         credits: { enabled: false }
       });
@@ -394,6 +636,7 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
       });
     } else {
       const fallback = '<div style="padding:16px; text-align:center; color:#b30000; background:#fff3f3; border:1px solid #ffd0d0; border-radius:6px;">Highcharts could not be loaded from CDN (403/network block).</div>';
+      humidityDeltaChartContainer.innerHTML = fallback;
       chartContainer.innerHTML = fallback;
       historyContainer.innerHTML = fallback;
     }
@@ -408,6 +651,21 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
 
           if (chart) {
             chart.series[0].setData(toChartPoints(data.rpm), true, false, false);
+            chart.series[1].setData(toPressureDeltaSeries(data.climate.pressure_delta_hpa), true, false, false);
+          }
+
+          if (humidityDeltaChart) {
+            const now = Date.now();
+            const absHumDelta = toAbsHumidityDelta(data.climate.abs_humidity_dome_gm3 - data.climate.abs_humidity_outdoors_gm3);
+            const dewMargin = toDewMargin(data.climate.temp_dome_c, data.climate.dew_point_dome_c);
+            const riskColor = getDewRiskColor(dewMargin);
+            const shouldShiftDelta = humidityDeltaChart.series[0].data.length >= maxHistoryPoints;
+
+            humidityDeltaChart.series[0].update({ color: riskColor }, false);
+            humidityDeltaChart.series[1].update({ color: riskColor }, false);
+            humidityDeltaChart.series[0].addPoint([now, absHumDelta], false, shouldShiftDelta, false);
+            humidityDeltaChart.series[1].addPoint([now, dewMargin], false, shouldShiftDelta, false);
+            humidityDeltaChart.redraw();
           }
 
           if (historyChart) {
@@ -432,20 +690,207 @@ const char htmlTemplate[] PROGMEM = R"rawliteral(
 
     updateData();
     setInterval(updateData, 2000);
+
+    // Configuration panel management
+    const configPanel = document.getElementById('configPanel');
+    const cfgContent = document.getElementById('cfgContent');
+    const cfgToggleHeader = document.getElementById('cfgToggleHeader');
+    const cfgToggleText = document.getElementById('cfgToggleText');
+    const cfgLoadBtn = document.getElementById('cfgLoadBtn');
+    const cfgSaveBtn = document.getElementById('cfgSaveBtn');
+    const cfgResetBtn = document.getElementById('cfgResetBtn');
+    const cfgStatus = document.getElementById('cfgStatus');
+
+    const configInputs = {
+      startup: document.getElementById('cfgStartup'),
+      base: document.getElementById('cfgBase'),
+      dewMarginCoeff: document.getElementById('cfgDewMarginCoeff'),
+      dewMarginMult: document.getElementById('cfgDewMarginMult'),
+      humidityCoeff: document.getElementById('cfgHumidityCoeff'),
+      humidityMax: document.getElementById('cfgHumidityMax'),
+      rhExcessCoeff: document.getElementById('cfgRhExcessCoeff'),
+      rhExcessMax: document.getElementById('cfgRhExcessMax'),
+      rhThreshold: document.getElementById('cfgRhThreshold'),
+      outsidePenalty: document.getElementById('cfgOutsidePenalty'),
+      refPressure: document.getElementById('cfgRefPressure'),
+      pressureCoeff: document.getElementById('cfgPressureCoeff'),
+      pressureMax: document.getElementById('cfgPressureMax'),
+      overrideDur: document.getElementById('cfgOverrideDur'),
+      disableFan: document.getElementById('cfgDisableFan'),
+      pwmFreq: document.getElementById('cfgPwmFreq'),
+      mqttTempDome: document.getElementById('cfgMqttTempDome'),
+      mqttRelHumDome: document.getElementById('cfgMqttRelHumDome'),
+      mqttRelHumOutdoors: document.getElementById('cfgMqttRelHumOutdoors'),
+      mqttPressureDome: document.getElementById('cfgMqttPressureDome'),
+      mqttPressure: document.getElementById('cfgMqttPressure'),
+      mqttTempOutdoors: document.getElementById('cfgMqttTempOutdoors'),
+      mqttAbsHumRoof: document.getElementById('cfgMqttAbsHumRoof'),
+      mqttAbsHumDome: document.getElementById('cfgMqttAbsHumDome')
+    };
+
+    function setConfigStatus(message, isError) {
+      cfgStatus.textContent = message;
+      cfgStatus.style.color = isError ? '#b00020' : '#1a7a2e';
+    }
+
+    function loadConfigFromDevice() {
+      cfgStatus.textContent = 'Loading...';
+      cfgStatus.style.color = '#666';
+      fetch('/api/config')
+        .then(response => response.json())
+        .then(data => {
+          configInputs.startup.value = data.startupThresholdPercent;
+          configInputs.base.value = data.baseScore;
+          configInputs.dewMarginCoeff.value = data.dewMarginCoeff;
+          configInputs.dewMarginMult.value = data.dewMarginMultiplier;
+          configInputs.humidityCoeff.value = data.humidityGapCoeff;
+          configInputs.humidityMax.value = data.humidityGapMax;
+          configInputs.rhExcessCoeff.value = data.relHumExcessCoeff;
+          configInputs.rhExcessMax.value = data.relHumExcessMax;
+          configInputs.rhThreshold.value = data.relHumThreshold;
+          configInputs.outsidePenalty.value = data.outsideHumidityPenalty;
+          configInputs.refPressure.value = data.referencePressure;
+          configInputs.pressureCoeff.value = data.pressureCoeff;
+          configInputs.pressureMax.value = data.pressureAdjustMax;
+          configInputs.overrideDur.value = data.pwmOverrideDurationSec;
+          configInputs.disableFan.checked = data.disableFanOperation ? true : false;
+          configInputs.pwmFreq.value = data.pwmFrequency || 25000;
+          if (data.mqtt) {
+            configInputs.mqttTempDome.value = data.mqtt.tempDome || '';
+            configInputs.mqttRelHumDome.value = data.mqtt.relHumDome || '';
+            configInputs.mqttRelHumOutdoors.value = data.mqtt.relHumOutdoors || '';
+            configInputs.mqttPressureDome.value = data.mqtt.pressureDome || '';
+            configInputs.mqttPressure.value = data.mqtt.pressureOutdoors || '';
+            configInputs.mqttTempOutdoors.value = data.mqtt.tempOutdoors || '';
+            configInputs.mqttAbsHumRoof.value = data.mqtt.absHumRoofMeasured || '';
+            configInputs.mqttAbsHumDome.value = data.mqtt.absHumDomeMeasured || '';
+          }
+          setConfigStatus('Configuration loaded successfully', false);
+        })
+        .catch(() => {
+          setConfigStatus('Failed to load configuration', true);
+        });
+    }
+
+    function saveConfigToDevice() {
+      cfgStatus.textContent = 'Saving...';
+      cfgStatus.style.color = '#666';
+
+      const payload = {
+        startupThresholdPercent: parseInt(configInputs.startup.value),
+        baseScore: parseFloat(configInputs.base.value),
+        dewMarginCoeff: parseFloat(configInputs.dewMarginCoeff.value),
+        dewMarginMultiplier: parseFloat(configInputs.dewMarginMult.value),
+        humidityGapCoeff: parseFloat(configInputs.humidityCoeff.value),
+        humidityGapMax: parseFloat(configInputs.humidityMax.value),
+        relHumExcessCoeff: parseFloat(configInputs.rhExcessCoeff.value),
+        relHumExcessMax: parseFloat(configInputs.rhExcessMax.value),
+        relHumThreshold: parseFloat(configInputs.rhThreshold.value),
+        outsideHumidityPenalty: parseFloat(configInputs.outsidePenalty.value),
+        referencePressure: parseFloat(configInputs.refPressure.value),
+        pressureCoeff: parseFloat(configInputs.pressureCoeff.value),
+        pressureAdjustMax: parseFloat(configInputs.pressureMax.value),
+        pwmOverrideDurationSec: parseInt(configInputs.overrideDur.value),
+        disableFanOperation: configInputs.disableFan.checked ? 1 : 0,
+        pwmFrequency: parseInt(configInputs.pwmFreq.value),
+        mqtt: {
+          tempDome: configInputs.mqttTempDome.value,
+          relHumDome: configInputs.mqttRelHumDome.value,
+          relHumOutdoors: configInputs.mqttRelHumOutdoors.value,
+          pressureDome: configInputs.mqttPressureDome.value,
+          pressureOutdoors: configInputs.mqttPressure.value,
+          tempOutdoors: configInputs.mqttTempOutdoors.value,
+          absHumRoofMeasured: configInputs.mqttAbsHumRoof.value,
+          absHumDomeMeasured: configInputs.mqttAbsHumDome.value
+        }
+      };
+
+      fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      })
+        .then(response => response.json())
+        .then(data => {
+          if (data.status === 'saved') {
+            setConfigStatus('Configuration saved successfully', false);
+          } else if (data.error === 'ota_in_progress') {
+            setConfigStatus('Cannot save during OTA update', true);
+          } else {
+            setConfigStatus('Save failed: ' + (data.error || 'unknown error'), true);
+          }
+        })
+        .catch(() => {
+          setConfigStatus('Failed to save configuration', true);
+        });
+    }
+
+    function resetToDefaults() {
+      configInputs.startup.value = 20;
+      configInputs.base.value = 18.0;
+      configInputs.dewMarginCoeff.value = 4.0;
+      configInputs.dewMarginMult.value = 16.0;
+      configInputs.humidityCoeff.value = 3.0;
+      configInputs.humidityMax.value = 24.0;
+      configInputs.rhExcessCoeff.value = 0.45;
+      configInputs.rhExcessMax.value = 16.0;
+      configInputs.rhThreshold.value = 60.0;
+      configInputs.outsidePenalty.value = -50.0;
+      configInputs.refPressure.value = 1013.25;
+      configInputs.pressureCoeff.value = 0.03;
+      configInputs.pressureMax.value = 4.0;
+      configInputs.overrideDur.value = 300;
+      configInputs.disableFan.checked = false;
+      configInputs.pwmFreq.value = 25000;
+      configInputs.mqttTempDome.value = "openknx.0.Sensoren.Raumtemperaturen.Raumtemperatur_Sternwarte_Kuppel";
+      configInputs.mqttRelHumDome.value = "openknx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Kuppel";
+      configInputs.mqttRelHumOutdoors.value = "openknx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Dach";
+      configInputs.mqttPressureDome.value = "openknx.0.Sensoren.Wetterstation_Universal.Luftdruck_Kuppel_Sternwarte";
+      configInputs.mqttPressure.value = "openknx.0.Sensoren.Wetterstation_Universal.Luftdruck";
+      configInputs.mqttTempOutdoors.value = "openknx.0.Sensoren.Wetterstation_Universal.Temperatur";
+      configInputs.mqttAbsHumRoof.value = "openknx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Dach";
+      configInputs.mqttAbsHumDome.value = "openknx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Kuppel";
+      setConfigStatus('Reset to defaults', false);
+    }
+
+    cfgToggleHeader.addEventListener('click', () => {
+      if (cfgContent.style.display === 'none') {
+        cfgContent.style.display = 'block';
+        cfgToggleText.textContent = 'Climate Config (Collapse)';
+        loadConfigFromDevice();
+      } else {
+        cfgContent.style.display = 'none';
+        cfgToggleText.textContent = 'Climate Config';
+      }
+    });
+
+    cfgLoadBtn.addEventListener('click', loadConfigFromDevice);
+    cfgSaveBtn.addEventListener('click', saveConfigToDevice);
+    cfgResetBtn.addEventListener('click', resetToDefaults);
   </script>
 </body>
 </html>
 )rawliteral";
 
 // ====== INTERRUPT HANDLERS ======
-void IRAM_ATTR tachISR0() { pulseCount[0]++; }
-void IRAM_ATTR tachISR1() { pulseCount[1]++; }
-void IRAM_ATTR tachISR2() { pulseCount[2]++; }
-void IRAM_ATTR tachISR3() { pulseCount[3]++; }
-void IRAM_ATTR tachISR4() { pulseCount[4]++; }
-void IRAM_ATTR tachISR5() { pulseCount[5]++; }
-void IRAM_ATTR tachISR6() { pulseCount[6]++; }
-void IRAM_ATTR tachISR7() { pulseCount[7]++; }
+// Debounced interrupt handler: only count pulse if minimum interval has passed
+#define DEBOUNCED_ISR(index) \
+  void IRAM_ATTR tachISR##index() { \
+    unsigned long now = micros(); \
+    if ((now - lastInterruptTime[index]) >= debounceIntervalMicros) { \
+      pulseCount[index]++; \
+      lastInterruptTime[index] = now; \
+    } \
+  }
+
+DEBOUNCED_ISR(0)
+DEBOUNCED_ISR(1)
+DEBOUNCED_ISR(2)
+DEBOUNCED_ISR(3)
+DEBOUNCED_ISR(4)
+DEBOUNCED_ISR(5)
+DEBOUNCED_ISR(6)
+DEBOUNCED_ISR(7)
 
 void reattachTachInterruptForIndex(int index)
 {
@@ -671,6 +1116,11 @@ void recalculateClimateDerivedValues()
 
 uint8_t calculateSmartPwmPercent()
 {
+  if (climateConfig.disableFanOperation)
+  {
+    return 0;
+  }
+
   if (!climateInputsReady())
   {
     return fanSpeedPercent;
@@ -678,24 +1128,24 @@ uint8_t calculateSmartPwmPercent()
 
   const float dewMarginC = tempDomeC - dewPointDomeC;
   const float humidityGap = absHumidityDome - absHumidityOutdoors;
-  const float relHumidityExcess = relHumDome - 60.0f;
+  const float relHumidityExcess = relHumDome - climateConfig.relHumThreshold;
 
-  float score = 18.0f;
-  score += clampFloat((4.0f - dewMarginC) * 16.0f, 0.0f, 62.0f);
-  score += clampFloat(humidityGap * 3.0f, 0.0f, 24.0f);
-  score += clampFloat(relHumidityExcess * 0.45f, 0.0f, 16.0f);
+  float score = climateConfig.baseScore;
+  score += clampFloat((climateConfig.dewMarginCoeff - dewMarginC) * climateConfig.dewMarginMultiplier, 0.0f, climateConfig.dewMarginCoeff * climateConfig.dewMarginMultiplier);
+  score += clampFloat(humidityGap * climateConfig.humidityGapCoeff, 0.0f, climateConfig.humidityGapMax);
+  score += clampFloat(relHumidityExcess * climateConfig.relHumExcessCoeff, 0.0f, climateConfig.relHumExcessMax);
 
   // Do not ventilate if outside air is more humid than inside.
   if (humidityGap < 0.0f)
   {
-    score -= 50.0f;
+    score += climateConfig.outsideHumidityPenalty;
   }
 
   // Slightly higher base ventilation at lower pressure to keep airflow stable.
-  score += clampFloat((1013.25f - pressureOutdoorsHpa) * 0.03f, -4.0f, 4.0f);
+  score += clampFloat((climateConfig.referencePressure - pressureOutdoorsHpa) * climateConfig.pressureCoeff, -climateConfig.pressureAdjustMax, climateConfig.pressureAdjustMax);
 
   const uint8_t calculatedPercent = clampPercentInt(static_cast<int>(roundf(clampFloat(score, 0.0f, 100.0f))));
-  if (calculatedPercent < autoPwmStartupThresholdPercent)
+  if (calculatedPercent < climateConfig.startupThresholdPercent)
   {
     return 0;
   }
@@ -792,13 +1242,14 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
 
   const String topicCanonical = canonicalTopic(topic);
 
-  const bool isRelHumDome = topicMatchesCanonical(topicCanonical, topicKnxRelHumDome);
-  const bool isRelHumOutdoors = topicMatchesCanonical(topicCanonical, topicKnxRelHumOutdoors);
-  const bool isTempDome = topicMatchesCanonical(topicCanonical, topicKnxTempDome);
-  const bool isTempOutdoors = topicMatchesCanonical(topicCanonical, topicKnxTempOutdoors);
-  const bool isPressureOutdoors = topicMatchesCanonical(topicCanonical, topicKnxPressureOutdoors);
-  const bool isAbsHumDomeMeasured = topicMatchesCanonical(topicCanonical, topicKnxAbsHumDomeMeasured);
-  const bool isAbsHumRoofMeasured = topicMatchesCanonical(topicCanonical, topicKnxAbsHumRoofMeasured);
+  const bool isRelHumDome = topicMatchesCanonical(topicCanonical, mqttTopics.relHumDome);
+  const bool isRelHumOutdoors = topicMatchesCanonical(topicCanonical, mqttTopics.relHumOutdoors);
+  const bool isTempDome = topicMatchesCanonical(topicCanonical, mqttTopics.tempDome);
+  const bool isTempOutdoors = topicMatchesCanonical(topicCanonical, mqttTopics.tempOutdoors);
+  const bool isPressureDome = topicMatchesCanonical(topicCanonical, mqttTopics.pressureDome);
+  const bool isPressureOutdoors = topicMatchesCanonical(topicCanonical, mqttTopics.pressureOutdoors);
+  const bool isAbsHumDomeMeasured = topicMatchesCanonical(topicCanonical, mqttTopics.absHumDomeMeasured);
+  const bool isAbsHumRoofMeasured = topicMatchesCanonical(topicCanonical, mqttTopics.absHumRoofMeasured);
 
   if (isRelHumDome)
   {
@@ -815,6 +1266,15 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
   else if (isTempOutdoors)
   {
     tempOutdoorsC = value;
+  }
+  else if (isPressureDome)
+  {
+    float pressureHpa = value;
+    if (pressureHpa > 2000.0f)
+    {
+      pressureHpa /= 100.0f; // KNX sensors often publish pressure in Pa.
+    }
+    pressureDomeHpa = clampFloat(pressureHpa, 850.0f, 1100.0f);
   }
   else if (isPressureOutdoors)
   {
@@ -849,62 +1309,145 @@ void mqttCallback(char *topic, byte *payload, unsigned int length)
 
 void subscribeClimateTopics()
 {
-  mqttClient.subscribe(topicKnxTempDome);
-  mqttClient.subscribe(topicKnxRelHumDome);
-  mqttClient.subscribe(topicKnxRelHumOutdoors);
-  mqttClient.subscribe(topicKnxPressureOutdoors);
-  mqttClient.subscribe(topicKnxTempOutdoors);
-  mqttClient.subscribe(topicKnxAbsHumRoofMeasured);
-  mqttClient.subscribe(topicKnxAbsHumDomeMeasured);
+  // Subscribe to configured topics (using dot separator)
+  mqttClient.subscribe(mqttTopics.tempDome);
+  mqttClient.subscribe(mqttTopics.relHumDome);
+  mqttClient.subscribe(mqttTopics.relHumOutdoors);
+  mqttClient.subscribe(mqttTopics.pressureDome);
+  mqttClient.subscribe(mqttTopics.pressureOutdoors);
+  mqttClient.subscribe(mqttTopics.tempOutdoors);
+  mqttClient.subscribe(mqttTopics.absHumRoofMeasured);
+  mqttClient.subscribe(mqttTopics.absHumDomeMeasured);
 
-  // ioBroker MQTT adapters often expose object IDs with slash separators.
-  mqttClient.subscribe("knx/0/Sensoren/Raumtemperaturen/Raumtemperatur_Sternwarte_Kuppel");
-  mqttClient.subscribe("knx/0/Sensoren/Relative_Luftfeuchtigkeit/Relative_Luftfeuchte_Kuppel");
-  mqttClient.subscribe("knx/0/Sensoren/Relative_Luftfeuchtigkeit/Relative_Luftfeuchte_Dach");
-  mqttClient.subscribe("knx/0/Sensoren/Wetterstation_Universal/Luftdruck");
-  mqttClient.subscribe("knx/0/Sensoren/Wetterstation_Universal/Temperatur");
-  mqttClient.subscribe("knx/0/Sensoren/Absolute_Luftfeuchtigkeit/Absolute_Luftfeuchte_Dach");
-  mqttClient.subscribe("knx/0/Sensoren/Absolute_Luftfeuchtigkeit/Absolute_Luftfeuchte_Kuppel");
+  // Also subscribe to slash-separator variants (ioBroker MQTT adapters compatibility)
+  String slashTempDome(mqttTopics.tempDome);
+  slashTempDome.replace('.', '/');
+  mqttClient.subscribe(slashTempDome.c_str());
 
-  mqttClient.subscribe("/knx/0/Sensoren/Raumtemperaturen/Raumtemperatur_Sternwarte_Kuppel");
-  mqttClient.subscribe("/knx/0/Sensoren/Relative_Luftfeuchtigkeit/Relative_Luftfeuchte_Kuppel");
-  mqttClient.subscribe("/knx/0/Sensoren/Relative_Luftfeuchtigkeit/Relative_Luftfeuchte_Dach");
-  mqttClient.subscribe("/knx/0/Sensoren/Wetterstation_Universal/Luftdruck");
-  mqttClient.subscribe("/knx/0/Sensoren/Wetterstation_Universal/Temperatur");
-  mqttClient.subscribe("/knx/0/Sensoren/Absolute_Luftfeuchtigkeit/Absolute_Luftfeuchte_Dach");
-  mqttClient.subscribe("/knx/0/Sensoren/Absolute_Luftfeuchtigkeit/Absolute_Luftfeuchte_Kuppel");
+  String slashRelHumDome(mqttTopics.relHumDome);
+  slashRelHumDome.replace('.', '/');
+  mqttClient.subscribe(slashRelHumDome.c_str());
+
+  String slashRelHumOutdoors(mqttTopics.relHumOutdoors);
+  slashRelHumOutdoors.replace('.', '/');
+  mqttClient.subscribe(slashRelHumOutdoors.c_str());
+
+  String slashPressureDome(mqttTopics.pressureDome);
+  slashPressureDome.replace('.', '/');
+  mqttClient.subscribe(slashPressureDome.c_str());
+
+  String slashPressureOutdoors(mqttTopics.pressureOutdoors);
+  slashPressureOutdoors.replace('.', '/');
+  mqttClient.subscribe(slashPressureOutdoors.c_str());
+
+  String slashTempOutdoors(mqttTopics.tempOutdoors);
+  slashTempOutdoors.replace('.', '/');
+  mqttClient.subscribe(slashTempOutdoors.c_str());
+
+  String slashAbsHumRoof(mqttTopics.absHumRoofMeasured);
+  slashAbsHumRoof.replace('.', '/');
+  mqttClient.subscribe(slashAbsHumRoof.c_str());
+
+  String slashAbsHumDome(mqttTopics.absHumDomeMeasured);
+  slashAbsHumDome.replace('.', '/');
+  mqttClient.subscribe(slashAbsHumDome.c_str());
+}
+
+void resubscribeMqtt()
+{
+  Serial.println("Re-subscribing to MQTT climate topics...");
+  subscribeClimateTopics();
 }
 
 // ====== WIFI & MQTT ======
-void setupWiFi()
+bool verifyConnectedMac()
 {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED)
+  String expectedMac = String(mac_address);
+  expectedMac.trim();
+
+  if (expectedMac.length() == 0)
   {
-    delay(500);
-    Serial.print(".");
+    return true;
   }
 
   String connectedMac = WiFi.macAddress();
-  String expectedMac = String(mac_address);
   connectedMac.toUpperCase();
   expectedMac.toUpperCase();
 
   if (connectedMac != expectedMac)
   {
-    Serial.println("\nERROR: Connected MAC does not match configured mac_address");
+    Serial.println("ERROR: Connected MAC does not match configured mac_address");
     Serial.println("Expected: " + expectedMac);
     Serial.println("Actual:   " + connectedMac);
-    while (true)
-    {
-      delay(1000);
-    }
+    return false;
   }
 
-  Serial.println("\nWiFi connected, IP: " + WiFi.localIP().toString());
   Serial.println("WiFi MAC verified: " + connectedMac);
+  return true;
+}
+
+bool setupWiFi()
+{
+  WiFi.mode(WIFI_STA);
+  
+  // WiFi optimizations for stable OTA transfers
+  WiFi.setPhyMode(WIFI_PHY_MODE_11G);  // Lock to 802.11g for stability
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);  // Disable WiFi power saving
+  
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi (optimized for OTA)");
+
+  const unsigned long connectStartMs = millis();
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    if (millis() - connectStartMs >= wifiConnectTimeoutMs)
+    {
+      Serial.println("\nERROR: WiFi connect timeout");
+      return false;
+    }
+
+    delay(500);
+    Serial.print(".");
+    yield();
+  }
+
+  if (!verifyConnectedMac())
+  {
+    WiFi.disconnect();
+    return false;
+  }
+
+  wifiMacValidated = true;
+  Serial.println("\nWiFi connected, IP: " + WiFi.localIP().toString());
+  return true;
+}
+
+void ensureWiFiConnected()
+{
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    if (!wifiMacValidated)
+    {
+      wifiMacValidated = verifyConnectedMac();
+      if (!wifiMacValidated)
+      {
+        WiFi.disconnect();
+      }
+    }
+    return;
+  }
+
+  wifiMacValidated = false;
+
+  const unsigned long now = millis();
+  if (now - lastWiFiReconnectAttemptMs < wifiReconnectIntervalMs)
+  {
+    return;
+  }
+
+  lastWiFiReconnectAttemptMs = now;
+  Serial.println("WiFi disconnected, retrying connection...");
+  setupWiFi();
 }
 
 void reconnectMQTT()
@@ -938,6 +1481,383 @@ void reconnectMQTT()
   }
 }
 
+bool loadConfig()
+{
+  if (!LittleFS.exists(configPath))
+  {
+    Serial.println("Config file not found, creating default config...");
+    return saveConfig();
+  }
+
+  File file = LittleFS.open(configPath, "r");
+  if (!file)
+  {
+    Serial.println("Failed to open config file");
+    return false;
+  }
+
+  const size_t capacity = JSON_OBJECT_SIZE(24) + 1400;
+  DynamicJsonDocument doc(capacity);
+  DeserializationError error = deserializeJson(doc, file);
+  file.close();
+
+  if (error)
+  {
+    Serial.println("Failed to parse config JSON");
+    return false;
+  }
+
+  climateConfig.startupThresholdPercent = doc["startupThresholdPercent"] | 20;
+  climateConfig.baseScore = doc["baseScore"] | 18.0f;
+  climateConfig.dewMarginCoeff = doc["dewMarginCoeff"] | 4.0f;
+  climateConfig.dewMarginMultiplier = doc["dewMarginMultiplier"] | 16.0f;
+  climateConfig.humidityGapCoeff = doc["humidityGapCoeff"] | 3.0f;
+  climateConfig.humidityGapMax = doc["humidityGapMax"] | 24.0f;
+  climateConfig.relHumExcessCoeff = doc["relHumExcessCoeff"] | 0.45f;
+  climateConfig.relHumExcessMax = doc["relHumExcessMax"] | 16.0f;
+  climateConfig.relHumThreshold = doc["relHumThreshold"] | 60.0f;
+  climateConfig.outsideHumidityPenalty = doc["outsideHumidityPenalty"] | -50.0f;
+  climateConfig.pressureCoeff = doc["pressureCoeff"] | 0.03f;
+  climateConfig.pressureAdjustMax = doc["pressureAdjustMax"] | 4.0f;
+  climateConfig.referencePressure = doc["referencePressure"] | 1013.25f;
+  climateConfig.pwmOverrideDurationSec = doc["pwmOverrideDurationSec"] | 300;
+  climateConfig.disableFanOperation = doc["disableFanOperation"] | 0;
+  climateConfig.pwmFrequency = doc["pwmFrequency"] | 25000;
+  
+  // Apply PWM frequency immediately
+  pwmFrequencyHz = climateConfig.pwmFrequency;
+  analogWriteFreq(pwmFrequencyHz);
+
+  // Load MQTT topics
+  strlcpy(mqttTopics.tempDome, doc["mqtt"]["tempDome"] | "openknx.0.Sensoren.Raumtemperaturen.Raumtemperatur_Sternwarte_Kuppel", sizeof(mqttTopics.tempDome));
+  strlcpy(mqttTopics.relHumDome, doc["mqtt"]["relHumDome"] | "openknx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Kuppel", sizeof(mqttTopics.relHumDome));
+  strlcpy(mqttTopics.relHumOutdoors, doc["mqtt"]["relHumOutdoors"] | "openknx.0.Sensoren.Relative_Luftfeuchtigkeit.Relative_Luftfeuchte_Dach", sizeof(mqttTopics.relHumOutdoors));
+  strlcpy(mqttTopics.pressureDome, doc["mqtt"]["pressureDome"] | "openknx.0.Sensoren.Wetterstation_Universal.Luftdruck_Kuppel_Sternwarte", sizeof(mqttTopics.pressureDome));
+  strlcpy(mqttTopics.pressureOutdoors, doc["mqtt"]["pressureOutdoors"] | "openknx.0.Sensoren.Wetterstation_Universal.Luftdruck", sizeof(mqttTopics.pressureOutdoors));
+  strlcpy(mqttTopics.tempOutdoors, doc["mqtt"]["tempOutdoors"] | "openknx.0.Sensoren.Wetterstation_Universal.Temperatur", sizeof(mqttTopics.tempOutdoors));
+  strlcpy(mqttTopics.absHumRoofMeasured, doc["mqtt"]["absHumRoofMeasured"] | "openknx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Dach", sizeof(mqttTopics.absHumRoofMeasured));
+  strlcpy(mqttTopics.absHumDomeMeasured, doc["mqtt"]["absHumDomeMeasured"] | "openknx.0.Sensoren.Absolute_Luftfeuchtigkeit.Absolute_Luftfeuchte_Kuppel", sizeof(mqttTopics.absHumDomeMeasured));
+
+  Serial.println("Config loaded successfully");
+  return true;
+}
+
+bool saveConfig()
+{
+  const size_t capacity = JSON_OBJECT_SIZE(24) + 1400;
+  DynamicJsonDocument doc(capacity);
+
+  doc["startupThresholdPercent"] = climateConfig.startupThresholdPercent;
+  doc["baseScore"] = climateConfig.baseScore;
+  doc["dewMarginCoeff"] = climateConfig.dewMarginCoeff;
+  doc["dewMarginMultiplier"] = climateConfig.dewMarginMultiplier;
+  doc["humidityGapCoeff"] = climateConfig.humidityGapCoeff;
+  doc["humidityGapMax"] = climateConfig.humidityGapMax;
+  doc["relHumExcessCoeff"] = climateConfig.relHumExcessCoeff;
+  doc["relHumExcessMax"] = climateConfig.relHumExcessMax;
+  doc["relHumThreshold"] = climateConfig.relHumThreshold;
+  doc["outsideHumidityPenalty"] = climateConfig.outsideHumidityPenalty;
+  doc["pressureCoeff"] = climateConfig.pressureCoeff;
+  doc["pressureAdjustMax"] = climateConfig.pressureAdjustMax;
+  doc["referencePressure"] = climateConfig.referencePressure;
+  doc["pwmOverrideDurationSec"] = climateConfig.pwmOverrideDurationSec;
+  doc["disableFanOperation"] = climateConfig.disableFanOperation;
+  doc["pwmFrequency"] = climateConfig.pwmFrequency;
+
+  // Save MQTT topics
+  doc["mqtt"]["tempDome"] = mqttTopics.tempDome;
+  doc["mqtt"]["relHumDome"] = mqttTopics.relHumDome;
+  doc["mqtt"]["relHumOutdoors"] = mqttTopics.relHumOutdoors;
+  doc["mqtt"]["pressureDome"] = mqttTopics.pressureDome;
+  doc["mqtt"]["pressureOutdoors"] = mqttTopics.pressureOutdoors;
+  doc["mqtt"]["tempOutdoors"] = mqttTopics.tempOutdoors;
+  doc["mqtt"]["absHumRoofMeasured"] = mqttTopics.absHumRoofMeasured;
+  doc["mqtt"]["absHumDomeMeasured"] = mqttTopics.absHumDomeMeasured;
+
+  File file = LittleFS.open(configPath, "w");
+  if (!file)
+  {
+    Serial.println("Failed to open config file for writing");
+    return false;
+  }
+
+  if (serializeJson(doc, file) == 0)
+  {
+    Serial.println("Failed to write config to JSON");
+    file.close();
+    return false;
+  }
+
+  file.close();
+  Serial.println("Config saved successfully");
+  return true;
+}
+
+void sendConfigJson(AsyncWebServerRequest *request)
+{
+  AsyncResponseStream *response = request->beginResponseStream("application/json");
+  response->print(F("{\"startupThresholdPercent\":"));
+  response->print(climateConfig.startupThresholdPercent);
+  response->print(F(",\"baseScore\":"));
+  response->print(climateConfig.baseScore, 2);
+  response->print(F(",\"dewMarginCoeff\":"));
+  response->print(climateConfig.dewMarginCoeff, 2);
+  response->print(F(",\"dewMarginMultiplier\":"));
+  response->print(climateConfig.dewMarginMultiplier, 2);
+  response->print(F(",\"humidityGapCoeff\":"));
+  response->print(climateConfig.humidityGapCoeff, 2);
+  response->print(F(",\"humidityGapMax\":"));
+  response->print(climateConfig.humidityGapMax, 2);
+  response->print(F(",\"relHumExcessCoeff\":"));
+  response->print(climateConfig.relHumExcessCoeff, 2);
+  response->print(F(",\"relHumExcessMax\":"));
+  response->print(climateConfig.relHumExcessMax, 2);
+  response->print(F(",\"relHumThreshold\":"));
+  response->print(climateConfig.relHumThreshold, 2);
+  response->print(F(",\"outsideHumidityPenalty\":"));
+  response->print(climateConfig.outsideHumidityPenalty, 2);
+  response->print(F(",\"pressureCoeff\":"));
+  response->print(climateConfig.pressureCoeff, 4);
+  response->print(F(",\"pressureAdjustMax\":"));
+  response->print(climateConfig.pressureAdjustMax, 2);
+  response->print(F(",\"referencePressure\":"));
+  response->print(climateConfig.referencePressure, 2);
+  response->print(F(",\"pwmOverrideDurationSec\":"));
+  response->print(climateConfig.pwmOverrideDurationSec);
+  response->print(F(",\"disableFanOperation\":"));
+  response->print(climateConfig.disableFanOperation);
+  response->print(F(",\"pwmFrequency\":"));
+  response->print(climateConfig.pwmFrequency);
+  response->print(F(",\"mqtt\":{\"tempDome\":\""));
+  response->print(mqttTopics.tempDome);
+  response->print(F("\",\"relHumDome\":\""));
+  response->print(mqttTopics.relHumDome);
+  response->print(F("\",\"relHumOutdoors\":\""));
+  response->print(mqttTopics.relHumOutdoors);
+  response->print(F("\",\"pressureDome\":\""));
+  response->print(mqttTopics.pressureDome);
+  response->print(F("\",\"pressureOutdoors\":\""));
+  response->print(mqttTopics.pressureOutdoors);
+  response->print(F("\",\"tempOutdoors\":\""));
+  response->print(mqttTopics.tempOutdoors);
+  response->print(F("\",\"absHumRoofMeasured\":\""));
+  response->print(mqttTopics.absHumRoofMeasured);
+  response->print(F("\",\"absHumDomeMeasured\":\""));
+  response->print(mqttTopics.absHumDomeMeasured);
+  response->print(F("\"}}"));
+  request->send(response);
+}
+
+void setupOTA()
+{
+  ArduinoOTA.setHostname(ota_hostname);
+  ArduinoOTA.setPassword(ota_password);
+
+  ArduinoOTA.onStart([]()
+  {
+    otaUpdateInProgress = true;
+    otaProgressLastMs = millis();
+    stopPwmOverride();
+    mqttClient.disconnect();
+    Serial.println("\n>>> OTA update STARTED - WiFi optimized for file transfer");
+    Serial.println(">>> Recommendation: Position device near router, minimize interference");
+  });
+
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total)
+  {
+    otaProgressLastMs = millis();
+    if (progress % 51200 == 0 || progress == total)
+    {
+      float percent = (progress * 100.0) / total;
+      Serial.printf(">>> OTA Progress: %.1f%% (%u/%u bytes)\n", percent, progress, total);
+    }
+  });
+
+  ArduinoOTA.onEnd([]()
+  {
+    otaUpdateInProgress = false;
+    Serial.println("\n>>> OTA update FINISHED SUCCESSFULLY <<<\n");
+  });
+
+  ArduinoOTA.onError([](ota_error_t error)
+  {
+    otaUpdateInProgress = false;
+    const char* errorStr = "Unknown";
+    switch(error) {
+      case OTA_AUTH_ERROR: errorStr = "Auth Failed"; break;
+      case OTA_BEGIN_ERROR: errorStr = "Begin Failed"; break;
+      case OTA_CONNECT_ERROR: errorStr = "Connect Failed"; break;
+      case OTA_RECEIVE_ERROR: errorStr = "Receive Failed (network stall)"; break;
+      case OTA_END_ERROR: errorStr = "End Failed"; break;
+    }
+    Serial.printf("\n!!! OTA ERROR: %s [%u] !!!\n", errorStr, error);
+    Serial.println("WiFi Diagnostics:");
+    Serial.printf("  - Current RSSI: %d dBm (target: > -70)\n", WiFi.RSSI());
+    Serial.printf("  - WiFi Status: %d (3=WL_CONNECTED)\n", WiFi.status());
+    Serial.println("Troubleshooting:");
+    Serial.println("  1. Check WiFi signal strength (RSSI > -70 dBm recommended)");
+    Serial.println("  2. Move device < 1 meter from router");
+    Serial.println("  3. Restart device and retry OTA");
+    Serial.println("  4. Try uploading via serial (pio run -e nodemcuv2 --target upload)");
+  });
+
+  ArduinoOTA.begin();
+  Serial.println("\n========== OTA SYSTEM READY ==========");
+  Serial.printf("  Hostname: %s\n", ota_hostname);
+  Serial.printf("  Port: 8266 (UDP discovery -> TCP file transfer)\n");
+  Serial.printf("  IP Address: %s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("  WiFi RSSI: %d dBm\n", WiFi.RSSI());
+  Serial.printf("  WiFi Status: %d (3=connected)\n", WiFi.status());
+  Serial.println("  Listening for OTA requests...\n");
+}
+
+bool isControlAuthorized(AsyncWebServerRequest *request)
+{
+  if (request->authenticate(web_user, web_pass))
+  {
+    return true;
+  }
+
+  request->requestAuthentication();
+  return false;
+}
+
+void printJsonFloatOrNull(Print *out, float value)
+{
+  if (isFiniteClimateValue(value))
+  {
+    out->print(value, 2);
+  }
+  else
+  {
+    out->print(F("null"));
+  }
+}
+
+void sendPwmStateJson(AsyncWebServerRequest *request)
+{
+  AsyncResponseStream *response = request->beginResponseStream("application/json");
+  response->print(F("{\"pwm_internal\":"));
+  response->print(useInternalPwm ? F("true") : F("false"));
+  response->print(F(",\"fan_speed_percent\":"));
+  response->print(fanSpeedPercent);
+  response->print(F(",\"pwm_override_active\":"));
+  response->print(isPwmOverrideActiveNow() ? F("true") : F("false"));
+  response->print(F(",\"pwm_override_remaining_sec\":"));
+  if (isPwmOverrideActiveNow())
+  {
+    response->print(getPwmOverrideRemainingMs() / 1000);
+  }
+  else
+  {
+    response->print(0);
+  }
+  response->print(F("}"));
+  request->send(response);
+}
+
+void sendDashboardDataJson(AsyncWebServerRequest *request)
+{
+  AsyncResponseStream *response = request->beginResponseStream("application/json");
+  response->print(F("{\"rpm\":["));
+  for (int i = 0; i < 8; i++)
+  {
+    if (i > 0)
+    {
+      response->print(',');
+    }
+    response->print(rpm[i]);
+  }
+
+  response->print(F("],\"pwm_internal\":"));
+  response->print(useInternalPwm ? F("true") : F("false"));
+  response->print(F(",\"fan_speed_percent\":"));
+  response->print(fanSpeedPercent);
+  response->print(F(",\"pwm_override_active\":"));
+  response->print(isPwmOverrideActiveNow() ? F("true") : F("false"));
+  response->print(F(",\"pwm_override_remaining_sec\":"));
+  if (isPwmOverrideActiveNow())
+  {
+    response->print(getPwmOverrideRemainingMs() / 1000);
+  }
+  else
+  {
+    response->print(0);
+  }
+  response->print(F(",\"mqtt_connected\":"));
+  response->print(mqttClient.connected() ? F("true") : F("false"));
+  response->print(F(",\"mqtt_last_receive_sec\":"));
+  if (lastMqttReceiveMs == 0)
+  {
+    response->print(F("null"));
+  }
+  else
+  {
+    response->print((millis() - lastMqttReceiveMs) / 1000);
+  }
+
+  response->print(F(",\"mqtt_any_last_receive_sec\":"));
+  if (lastAnyMqttReceiveMs == 0)
+  {
+    response->print(F("null"));
+  }
+  else
+  {
+    response->print((millis() - lastAnyMqttReceiveMs) / 1000);
+  }
+
+  response->print(F(",\"mqtt_rx_count\":"));
+  response->print(mqttRxCount);
+  response->print(F(",\"mqtt_last_topic\":"));
+  if (lastMqttTopic.length() > 0)
+  {
+    response->print('"');
+    response->print(jsonEscapeString(lastMqttTopic));
+    response->print('"');
+  }
+  else
+  {
+    response->print(F("null"));
+  }
+
+  response->print(F(",\"climate\":{"));
+  response->print(F("\"rh_dome\":"));
+  printJsonFloatOrNull(response, relHumDome);
+  response->print(F(",\"rh_outdoors\":"));
+  printJsonFloatOrNull(response, relHumOutdoors);
+  response->print(F(",\"temp_dome_c\":"));
+  printJsonFloatOrNull(response, tempDomeC);
+  response->print(F(",\"temp_outdoors_c\":"));
+  printJsonFloatOrNull(response, tempOutdoorsC);
+  response->print(F(",\"pressure_dome_hpa\":"));
+  printJsonFloatOrNull(response, pressureDomeHpa);
+  response->print(F(",\"pressure_outdoors_hpa\":"));
+  printJsonFloatOrNull(response, pressureOutdoorsHpa);
+  response->print(F(",\"pressure_delta_hpa\":"));
+  if (isFiniteClimateValue(pressureDomeHpa) && isFiniteClimateValue(pressureOutdoorsHpa))
+  {
+    response->print(pressureDomeHpa - pressureOutdoorsHpa, 2);
+  }
+  else
+  {
+    response->print(F("null"));
+  }
+  response->print(F(",\"dew_point_dome_c\":"));
+  printJsonFloatOrNull(response, dewPointDomeC);
+  response->print(F(",\"dew_point_outdoors_c\":"));
+  printJsonFloatOrNull(response, dewPointOutdoorsC);
+  response->print(F(",\"abs_humidity_dome_gm3\":"));
+  printJsonFloatOrNull(response, absHumidityDome);
+  response->print(F(",\"abs_humidity_outdoors_gm3\":"));
+  printJsonFloatOrNull(response, absHumidityOutdoors);
+  response->print(F(",\"abs_humidity_dome_measured_gm3\":"));
+  printJsonFloatOrNull(response, absHumidityDomeMeasured);
+  response->print(F(",\"abs_humidity_roof_measured_gm3\":"));
+  printJsonFloatOrNull(response, absHumidityRoofMeasured);
+  response->print(F("}}"));
+  request->send(response);
+}
+
 // ====== SETUP ======
 void setup()
 {
@@ -945,6 +1865,17 @@ void setup()
   delay(300);
   Serial.println();
   Serial.println("Booting fan monitor firmware...");
+
+  if (!LittleFS.begin())
+  {
+    Serial.println("ERROR: LittleFS mount failed");
+    while (true)
+    {
+      delay(1000);
+    }
+  }
+
+  loadConfig();
 
   pinMode(pwmSourceSelectPin, OUTPUT);
   digitalWrite(pwmSourceSelectPin, LOW);
@@ -954,6 +1885,7 @@ void setup()
   applyPwmControl();
 
   setupWiFi();
+  setupOTA();
   mqttClient.setServer(mqtt_server, mqtt_port);
   mqttClient.setCallback(mqttCallback);
 
@@ -976,66 +1908,33 @@ void setup()
   // Web server route
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
             {
+    if (!isControlAuthorized(request)) {
+      return;
+    }
+
     AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", htmlTemplate);
     request->send(response); });
 
   server.on("/data", HTTP_GET, [](AsyncWebServerRequest *request)
             {
-    syncPwmOverrideState();
-    String json = "{\"rpm\":[";
-    for (int i = 0; i < 8; i++) {
-      if (i > 0) {
-        json += ",";
-      }
-      json += String(rpm[i]);
+    if (!isControlAuthorized(request)) {
+      return;
     }
-    json += "],\"pwm_internal\":";
-    json += useInternalPwm ? "true" : "false";
-    json += ",\"fan_speed_percent\":";
-    json += String(fanSpeedPercent);
-    json += ",\"pwm_override_active\":";
-    json += isPwmOverrideActiveNow() ? "true" : "false";
-    json += ",\"pwm_override_remaining_sec\":";
-    json += isPwmOverrideActiveNow() ? String(getPwmOverrideRemainingMs() / 1000) : "0";
-    json += ",\"mqtt_connected\":";
-    json += mqttClient.connected() ? "true" : "false";
-    json += ",\"mqtt_last_receive_sec\":";
-    json += (lastMqttReceiveMs == 0) ? "null" : String((millis() - lastMqttReceiveMs) / 1000);
-    json += ",\"mqtt_any_last_receive_sec\":";
-    json += (lastAnyMqttReceiveMs == 0) ? "null" : String((millis() - lastAnyMqttReceiveMs) / 1000);
-    json += ",\"mqtt_rx_count\":";
-    json += String(mqttRxCount);
-    json += ",\"mqtt_last_topic\":";
-    json += lastMqttTopic.length() > 0 ? ("\"" + jsonEscapeString(lastMqttTopic) + "\"") : "null";
-    json += ",\"climate\":{";
-    json += "\"rh_dome\":";
-    json += isFiniteClimateValue(relHumDome) ? String(relHumDome, 2) : "null";
-    json += ",\"rh_outdoors\":";
-    json += isFiniteClimateValue(relHumOutdoors) ? String(relHumOutdoors, 2) : "null";
-    json += ",\"temp_dome_c\":";
-    json += isFiniteClimateValue(tempDomeC) ? String(tempDomeC, 2) : "null";
-    json += ",\"temp_outdoors_c\":";
-    json += isFiniteClimateValue(tempOutdoorsC) ? String(tempOutdoorsC, 2) : "null";
-    json += ",\"pressure_outdoors_hpa\":";
-    json += isFiniteClimateValue(pressureOutdoorsHpa) ? String(pressureOutdoorsHpa, 2) : "null";
-    json += ",\"dew_point_dome_c\":";
-    json += isFiniteClimateValue(dewPointDomeC) ? String(dewPointDomeC, 2) : "null";
-    json += ",\"dew_point_outdoors_c\":";
-    json += isFiniteClimateValue(dewPointOutdoorsC) ? String(dewPointOutdoorsC, 2) : "null";
-    json += ",\"abs_humidity_dome_gm3\":";
-    json += isFiniteClimateValue(absHumidityDome) ? String(absHumidityDome, 2) : "null";
-    json += ",\"abs_humidity_outdoors_gm3\":";
-    json += isFiniteClimateValue(absHumidityOutdoors) ? String(absHumidityOutdoors, 2) : "null";
-    json += ",\"abs_humidity_dome_measured_gm3\":";
-    json += isFiniteClimateValue(absHumidityDomeMeasured) ? String(absHumidityDomeMeasured, 2) : "null";
-    json += ",\"abs_humidity_roof_measured_gm3\":";
-    json += isFiniteClimateValue(absHumidityRoofMeasured) ? String(absHumidityRoofMeasured, 2) : "null";
-    json += "}";
-    json += "}";
-    request->send(200, "application/json", json); });
+
+    syncPwmOverrideState();
+    sendDashboardDataJson(request); });
 
   server.on("/set_pwm", HTTP_GET, [](AsyncWebServerRequest *request)
             {
+    if (!isControlAuthorized(request)) {
+      return;
+    }
+
+    if (otaUpdateInProgress) {
+      request->send(503, "application/json", "{\"error\":\"ota_in_progress\"}");
+      return;
+    }
+
     syncPwmOverrideState();
 
     if (request->hasParam("internal")) {
@@ -1052,7 +1951,7 @@ void setup()
     if (request->hasParam("speed")) {
       fanSpeedPercent = clampPercentInt(request->getParam("speed")->value().toInt());
       pwmOverrideActive = true;
-      pwmOverrideUntilMs = millis() + pwmOverrideDurationMs;
+      pwmOverrideUntilMs = millis() + (climateConfig.pwmOverrideDurationSec * 1000UL);
     }
 
     if (!isPwmOverrideActiveNow() && useInternalPwm && climateInputsReady()) {
@@ -1060,17 +1959,83 @@ void setup()
     }
 
     applyPwmControl();
+    sendPwmStateJson(request); });
 
-    String json = "{\"pwm_internal\":";
-    json += useInternalPwm ? "true" : "false";
-    json += ",\"fan_speed_percent\":";
-    json += String(fanSpeedPercent);
-    json += ",\"pwm_override_active\":";
-    json += isPwmOverrideActiveNow() ? "true" : "false";
-    json += ",\"pwm_override_remaining_sec\":";
-    json += isPwmOverrideActiveNow() ? String(getPwmOverrideRemainingMs() / 1000) : "0";
-    json += "}";
-    request->send(200, "application/json", json); });
+  server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    request->send(204); });
+
+  server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    if (!isControlAuthorized(request)) {
+      return;
+    }
+    sendConfigJson(request); });
+
+  server.on("/api/config", HTTP_POST, [](AsyncWebServerRequest *request)
+            {
+    if (!isControlAuthorized(request)) {
+      return;
+    }
+
+    if (otaUpdateInProgress) {
+      request->send(503, "application/json", "{\"error\":\"ota_in_progress\"}");
+      return;
+    }
+
+    DynamicJsonDocument doc(JSON_OBJECT_SIZE(24) + 1400);
+
+    if (request->hasParam("body", true)) {
+      String body = request->getParam("body", true)->value();
+      if (deserializeJson(doc, body) != DeserializationError::Ok) {
+        request->send(400, "application/json", "{\"error\":\"invalid_json\"}");
+        return;
+      }
+    }
+
+    if (doc.containsKey("startupThresholdPercent")) climateConfig.startupThresholdPercent = doc["startupThresholdPercent"];
+    if (doc.containsKey("baseScore")) climateConfig.baseScore = doc["baseScore"];
+    if (doc.containsKey("dewMarginCoeff")) climateConfig.dewMarginCoeff = doc["dewMarginCoeff"];
+    if (doc.containsKey("dewMarginMultiplier")) climateConfig.dewMarginMultiplier = doc["dewMarginMultiplier"];
+    if (doc.containsKey("humidityGapCoeff")) climateConfig.humidityGapCoeff = doc["humidityGapCoeff"];
+    if (doc.containsKey("humidityGapMax")) climateConfig.humidityGapMax = doc["humidityGapMax"];
+    if (doc.containsKey("relHumExcessCoeff")) climateConfig.relHumExcessCoeff = doc["relHumExcessCoeff"];
+    if (doc.containsKey("relHumExcessMax")) climateConfig.relHumExcessMax = doc["relHumExcessMax"];
+    if (doc.containsKey("relHumThreshold")) climateConfig.relHumThreshold = doc["relHumThreshold"];
+    if (doc.containsKey("outsideHumidityPenalty")) climateConfig.outsideHumidityPenalty = doc["outsideHumidityPenalty"];
+    if (doc.containsKey("pressureCoeff")) climateConfig.pressureCoeff = doc["pressureCoeff"];
+    if (doc.containsKey("pressureAdjustMax")) climateConfig.pressureAdjustMax = doc["pressureAdjustMax"];
+    if (doc.containsKey("referencePressure")) climateConfig.referencePressure = doc["referencePressure"];
+    if (doc.containsKey("pwmOverrideDurationSec")) climateConfig.pwmOverrideDurationSec = doc["pwmOverrideDurationSec"];
+    if (doc.containsKey("disableFanOperation")) climateConfig.disableFanOperation = doc["disableFanOperation"];
+    
+    // Handle PWM frequency change and apply immediately
+    if (doc.containsKey("pwmFrequency")) {
+      climateConfig.pwmFrequency = doc["pwmFrequency"];
+      pwmFrequencyHz = climateConfig.pwmFrequency;
+      analogWriteFreq(pwmFrequencyHz);
+      Serial.printf("PWM frequency changed to %u Hz\n", pwmFrequencyHz);
+    }
+
+    // Handle MQTT topic updates
+    bool topicsChanged = false;
+    if (doc["mqtt"].containsKey("tempDome")) { strlcpy(mqttTopics.tempDome, doc["mqtt"]["tempDome"], sizeof(mqttTopics.tempDome)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("relHumDome")) { strlcpy(mqttTopics.relHumDome, doc["mqtt"]["relHumDome"], sizeof(mqttTopics.relHumDome)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("relHumOutdoors")) { strlcpy(mqttTopics.relHumOutdoors, doc["mqtt"]["relHumOutdoors"], sizeof(mqttTopics.relHumOutdoors)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("pressureDome")) { strlcpy(mqttTopics.pressureDome, doc["mqtt"]["pressureDome"], sizeof(mqttTopics.pressureDome)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("pressureOutdoors")) { strlcpy(mqttTopics.pressureOutdoors, doc["mqtt"]["pressureOutdoors"], sizeof(mqttTopics.pressureOutdoors)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("tempOutdoors")) { strlcpy(mqttTopics.tempOutdoors, doc["mqtt"]["tempOutdoors"], sizeof(mqttTopics.tempOutdoors)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("absHumRoofMeasured")) { strlcpy(mqttTopics.absHumRoofMeasured, doc["mqtt"]["absHumRoofMeasured"], sizeof(mqttTopics.absHumRoofMeasured)); topicsChanged = true; }
+    if (doc["mqtt"].containsKey("absHumDomeMeasured")) { strlcpy(mqttTopics.absHumDomeMeasured, doc["mqtt"]["absHumDomeMeasured"], sizeof(mqttTopics.absHumDomeMeasured)); topicsChanged = true; }
+
+    if (saveConfig()) {
+      if (topicsChanged && mqttClient.connected()) {
+        resubscribeMqtt();
+      }
+      request->send(200, "application/json", "{\"status\":\"saved\"}");
+    } else {
+      request->send(500, "application/json", "{\"error\":\"save_failed\"}");
+    } });
 
   server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest *request)
             {
@@ -1083,11 +2048,49 @@ void setup()
 // ====== LOOP ======
 void loop()
 {
-  if (!mqttClient.connected())
+  ensureWiFiConnected();
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    ArduinoOTA.handle();
+    
+    // Debug: Show OTA listener is active (every 30 seconds)
+    static unsigned long lastOtaDebugMs = 0;
+    if (millis() - lastOtaDebugMs > 30000)
+    {
+      lastOtaDebugMs = millis();
+      Serial.printf("[OTA LISTENER ACTIVE] RSSI=%d dBm | IP=%s | Port=8266\n", 
+                    WiFi.RSSI(), WiFi.localIP().toString().c_str());
+    }
+    
+    // OTA stall detection: monitor for no progress beyond timeout
+    if (otaUpdateInProgress)
+    {
+      unsigned long elapsedMs = millis() - otaProgressLastMs;
+      if (elapsedMs > otaProgressTimeoutMs)
+      {
+        Serial.printf("WARNING: OTA stalled for %lu ms - no progress detected\n", elapsedMs);
+        Serial.println("Device will continue waiting. If this persists, restart device and retry.");
+        // We don't force abort here to match ArduinoOTA behavior
+      }
+    }
+  }
+
+  if (otaUpdateInProgress)
+  {
+    // During OTA: minimize other activity, give max CPU to WiFi stack
+    yield();
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED && !mqttClient.connected())
   {
     reconnectMQTT();
   }
-  mqttClient.loop();
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    mqttClient.loop();
+  }
   syncPwmOverrideState();
 
   static unsigned long lastUpdate = 0;
@@ -1110,17 +2113,26 @@ void loop()
   { // Every second
     for (int i = 0; i < 8; i++)
     {
+      // Raw pulse count diagnostics (uncomment to debug sensor issues)
+      // Serial.printf("Fan %d raw pulseCount: %lu (before RPM calc)\n", i + 1, pulseCount[i]);
       rpm[i] = (pulseCount[i] * 60) / 2; // 2 pulses per revolution
       pulseCount[i] = 0;
     }
 
-    // Publish RPM values to MQTT (debug serial output disabled)
+    // Diagnostic: Enable serial debug for all RPM values
     for (int i = 0; i < 8; i++)
     {
-      // Serial.printf("Fan %d: %u RPM\n", i + 1, rpm[i]);
+      Serial.printf("Fan %d: %u RPM (pulses/sec * 30)\n", i + 1, rpm[i]);
+    }
+
+    // Publish RPM values to MQTT
+    for (int i = 0; i < 8; i++)
+    {
       String topic = "sternwarte/luefter/fan" + String(i + 1);
       mqttClient.publish(topic.c_str(), String(rpm[i]).c_str());
     }
+
+    lastUpdate = now;
 
     if (climateInputsReady())
     {

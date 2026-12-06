@@ -104,9 +104,50 @@ Published periodically by firmware:
 - GET / : dashboard page
 - GET /data : JSON with RPM, PWM, MQTT status, and climate values
 - GET /set_pwm : control endpoint
+  - protected with HTTP basic auth (web_user/web_pass in include/local_secrets.h)
   - internal=0|1
   - speed=0..100
   - stop_override=1
+
+## OTA Firmware Update
+
+ArduinoOTA is enabled in firmware and protected by ota_password from include/local_secrets.h.
+
+### Current OTA configuration
+
+The OTA environment in [platformio.ini](platformio.ini) is preconfigured for the validated setup:
+
+- upload_port = domefancontroller.ww.minixhofer.com
+- upload_protocol = espota
+- upload_flags include:
+  - --auth=...
+  - --host_ip=10.1.0.5
+  - --host_port=3232
+
+The fixed host_ip and host_port prevent callback path issues on PCs with multiple adapters (VPN, Hyper-V, WSL, additional WLAN adapters).
+
+### Standard OTA command
+
+```sh
+platformio run --environment nodemcuv2_ota --target upload
+```
+
+If upload output shows `Authenticating...OK` and then `No response from device`, this is often a host-side firewall or adapter routing issue on the PC (not a device password issue).
+
+### Resolved issue: "Authenticating...OK" followed by "No response from device"
+
+If OTA auth succeeds but upload stalls, the typical root cause is callback traffic blocked on the host PC.
+
+Validated fix:
+
+1. Keep fixed callback settings in [platformio.ini](platformio.ini) (host_ip and host_port).
+2. Ensure Windows Firewall allows inbound UDP and TCP on port 3232 for Private profile.
+3. Ensure inbound allow for PlatformIO Python on Private profile.
+4. Temporarily disconnect VPN/tunnel adapters during OTA upload.
+
+Detection note: the firmware cannot directly detect PC firewall blocking. Use host-side heuristic instead: if auth succeeds but no transfer starts, treat it as callback path blocked on the host.
+
+Reference: [OTA_DIAGNOSTIC_GUIDE.md](OTA_DIAGNOSTIC_GUIDE.md)
 
 ## Build and Upload
 
